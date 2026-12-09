@@ -220,14 +220,17 @@
   }
   // Empresa propuesta para los modelos sin empresa: solo si en TODAS sus filas aparece la misma empresa
   // rows: [{model, company}] · current: {modelo: empresa}. Devuelve [{model, company, filas}]
+  // V4 · Fase 3 · paso 4.0: diccionarios por modelo, empresa o jornada sin prototipo (Object.create(null)): «constructor»,
+  // «__proto__» y «toString» son nombres como cualquier otro. Lo que llega de fuera (current) se lee solo como propiedad propia.
+  const propia = (o, k) => o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
   function proposeCompanies(rows, current) {
-    const seen = {};
+    const seen = Object.create(null);
     for (const r of rows) {
       const m = normModel(r.model); if (!m) continue;
       (seen[m] = seen[m] || { companies: new Set(), n: 0 }).n++;
       seen[m].companies.add(normCompany(r.company));
     }
-    return Object.keys(seen).filter(m => !normCompany(current && current[m]))
+    return Object.keys(seen).filter(m => !normCompany(propia(current, m) ? current[m] : ''))
       .map(m => ({ model: m, set: [...seen[m].companies], filas: seen[m].n }))
       .filter(x => x.set.length === 1 && x.set[0])
       .map(x => ({ model: x.model, company: x.set[0], filas: x.filas }))
@@ -320,7 +323,7 @@
     const end = fin ? msOf(fin.ts) : (isFinite(nowMs) ? Math.max(nowMs, lastMs) : lastMs);
     if (day && day < START_ISO) warn('antes_inicio_datos', 'Jornada anterior al 05/10/2026: no entra en los datos');
 
-    const segments = [], pauses = [], models = {}, order = [];
+    const segments = [], pauses = [], models = Object.create(null), order = [];
     const M = m => { if (!models[m]) { models[m] = { ms: 0, effMs: 0, rep: 0, sinRep: 0, desc: 0, inMs: 0, outMs: 0, imputedTo: null }; order.push(m); } return models[m]; };
     const imps = new Map();      // modelo origen → último evento de imputación
     const checkCompany = (m, ev) => {
@@ -518,9 +521,31 @@
     return out;
   }
 
-  // ---------------- filas del Excel generadas por jornada ----------------
-  // Una fila por modelo con horas o entregas. day queda como 'AAAA-MM-DD' (el escritorio lo convierte a Date).
-  // metaOf(model) -> {pixel, amb} (opcional)
+  // ---------------- filas de Datos generadas por el fichaje: una por día + modelo + empresa ----------------
+  // Cada fila suma REP, ENTREGADO, DESCARTADOS y HORAS de todas las jornadas CERRADAS de ese día para ese modelo y esa
+  // empresa. Dos modelos o dos empresas distintos son filas distintas. La X va en la fila. Las HORAS de las filas de un
+  // día suman la duración de sus jornadas: el redondeo a 2 decimales se hace una sola vez, a nivel de día (mayor resto).
+  // list: análisis de las jornadas de UN día (ya filtradas: cerradas y volcables). metaOf(model) -> {pixel, amb}.
+  function dayRows(list, day, metaOf) {
+    const map = new Map(), acc = [];
+    for (const a of list) for (const m of a.order) {
+      const s = a.models[m];
+      if (!(s.ms > 0 || s.rep > 0 || s.sinRep > 0 || s.desc > 0)) continue;
+      const company = normCompany(a.company), key = normModel(m) + '\u0000' + company;
+      let x = map.get(key);
+      if (!x) { x = { model: m, company, ms: 0, rep: 0, ent: 0, desc: 0 }; map.set(key, x); acc.push(x); }
+      x.ms += s.ms; x.rep += s.rep; x.ent += s.rep + s.sinRep; x.desc += s.desc;
+    }
+    acc.sort((p, q) => p.company.localeCompare(q.company, 'es') || p.model.localeCompare(q.model, 'es'));
+    const hours = splitRound(acc.map(x => x.ms / 3600000));
+    return acc.map((x, i) => {
+      const meta = (typeof metaOf === 'function' && metaOf(x.model)) || {};
+      return { trab: 'X', day, model: x.model, pixel: meta.pixel || '', amb: meta.amb || '',
+        tiles: x.rep, hours: hours[i], company: x.company, entregado: x.ent, modXls: null, descartados: x.desc, src: 'fichaje' };
+    });
+  }
+  // Formato ANTERIOR (hasta la versión por días): una fila por jornada y modelo, con su jornadaId. Solo sirve para
+  // reconocer y migrar las filas ya volcadas con ese formato.
   function jornadaRows(a, metaOf) {
     const out = [];
     for (const m of a.order) {
@@ -533,14 +558,25 @@
     }
     return out;
   }
+  // Jornadas que entran en Datos: cerradas y desde el 05/10/2026 (opts.exclude: jornadas aún sin resolver, p. ej. con la
+  // pregunta de imputación abierta: no entran hasta que se decida)
+  const volcable = a => !!(a && !a.open && a.day && a.day >= START_ISO);
+  const entran = (analyses, exclude) => { const ex = new Set(exclude || []); return analyses.filter(a => volcable(a) && !ex.has(a.jornadaId)); };
+  const byDay = list => { const m = new Map(); for (const a of list) { if (!m.has(a.day)) m.set(a.day, []); m.get(a.day).push(a); } return m; };
+  // Todas las filas que genera el fichaje (todos los días), ordenadas por día
+  function generatedRows(analyses, metaOf, exclude) {
+    return [...byDay(entran(analyses, exclude)).entries()].sort((p, q) => p[0].localeCompare(q[0])).flatMap(([day, js]) => dayRows(js, day, metaOf));
+  }
   // Clave de coincidencia exacta fila Excel ↔ fila generada (HORAS a 2 decimales)
   const rowKey = (r, dayStr) => [dayStr, normModel(r.model), normCompany(r.company), Number(r.tiles) || 0, round2(r.hours).toFixed(2),
     r.entregado === null || r.entregado === undefined ? '' : Number(r.entregado), Number(r.descartados) || 0].join('|');
 
-  // Tras cargar un Excel: devuelve el jornadaId a las filas que coinciden con las generadas.
-  // rows: filas cargadas (sin src) · generated: filas de jornadas cerradas · dayStrOf(row) -> 'AAAA-MM-DD'
-  // Devuelve {rows (copias), matched, missing[{jornadaId, day, model}], extra[{index, day, model}]}
-  function retagRows(rows, generated, dayStrOf) {
+  // Tras cargar un Excel: las filas que coinciden exactamente con una fila generada por día recuperan su marca ⏱ FICHAJE.
+  // Las que coinciden con el formato anterior (una fila por jornada) se marcan como «formato anterior» (llevan jornadaId):
+  // su día queda sin volcar hasta «Volcar de nuevo», que las pasa al formato nuevo.
+  // rows: filas cargadas (sin src) · generated: filas por día · dayStrOf(row) -> 'AAAA-MM-DD' · legacy: filas del formato anterior (opcional)
+  // Devuelve {rows (copias), matched, migrables, missing[{day, model, company}], extra[{index, day, model}]}
+  function retagRows(rows, generated, dayStrOf, legacy) {
     const ds = r => (r.day ? r.day : dayStrOf(r));
     const pool = new Map();
     const out = rows.map((r, i) => {
@@ -548,68 +584,75 @@
       if (!c.src) { const k = rowKey(c, ds(c)); if (!pool.has(k)) pool.set(k, []); pool.get(k).push(i); }
       return c;
     });
-    let matched = 0; const missing = [];
+    let matched = 0, migrables = 0; const missing = [];
     for (const g of generated) {
       const k = rowKey(g, g.day), q = pool.get(k);
-      if (q && q.length) { const i = q.shift(); out[i].src = 'fichaje'; out[i].jornadaId = g.jornadaId; out[i].trab = 'X'; matched++; }
-      else missing.push({ jornadaId: g.jornadaId, day: g.day, model: g.model });
+      if (q && q.length) { const i = q.shift(); out[i].src = 'fichaje'; delete out[i].jornadaId; out[i].trab = 'X'; matched++; }
+      else missing.push({ day: g.day, model: g.model, company: g.company });
+    }
+    // filas del formato anterior que sobran: se reconocen (así no se pregunta por ellas) y su día queda sin volcar
+    const missDays = new Set(missing.map(m => m.day));
+    for (const g of (legacy || [])) {
+      if (!missDays.has(g.day)) continue;
+      const q = pool.get(rowKey(g, g.day));
+      if (q && q.length) { const i = q.shift(); out[i].src = 'fichaje'; out[i].jornadaId = g.jornadaId; out[i].trab = 'X'; migrables++; }
     }
     const fichDays = new Set(generated.map(g => g.day));
     const extra = [];
     out.forEach((r, i) => { if (!r.src && r.model && fichDays.has(ds(r))) extra.push({ index: i, day: ds(r), model: r.model }); });
-    return { rows: out, matched, missing, extra };
+    return { rows: out, matched, migrables, missing, extra };
   }
-  // Sustituye solo las filas de esa jornada (nunca las de otras jornadas del mismo día)
-  const replaceJornadaRows = (rows, jornadaId, newRows) => rows.filter(r => r.jornadaId !== jornadaId).concat(newRows);
+  // Sustituye solo las filas ⏱ FICHAJE de ese día (nunca las de otros días)
+  const replaceDayRows = (rows, day, newRows, dayStrOf) => rows.filter(r => !(r.src === 'fichaje' && (r.day ? r.day : dayStrOf(r)) === day)).concat(newRows);
   // Filas del Excel (sin src) de un día: candidatas a la confirmación de volcado
   const excelRowsOfDay = (rows, dayStr, dayStrOf) => rows.filter(r => !r.src && r.model && (r.day || dayStrOf(r)) === dayStr);
 
-  // ---------------- volcado a Datos (por jornada y aditivo) ----------------
-  // Solo se tocan las filas con el jornadaId de las jornadas que se vuelcan: las de otras jornadas (también del
-  // mismo día) y las de otros días no cambian. Las filas del Excel (sin marca) de un día con fichaje:
+  // ---------------- volcado a Datos (por día) ----------------
+  // Al cerrar o editar una jornada, o al importar, se recalculan solo las filas ⏱ FICHAJE de ese día: se sustituyen
+  // todas las de ese día (sean del formato nuevo o del anterior) y las de otros días no cambian. Las filas del Excel
+  // (sin marca) de un día con fichaje:
   //   · si coinciden exactamente con una fila generada, la fila generada ocupa su lugar (no se duplica);
   //   · si no coinciden, se pregunta: «sumar» (se mantienen y se suman), «sustituir» (se quitan) o «cancelar»
   //     (ese día no se vuelca). Las mantenidas se recuerdan en keep {día: [rowKey]} para no volver a preguntar,
   //     también tras exportar y recargar el Excel (la clave es su contenido).
-  // opts: {metaOf(model) -> {pixel, amb}, dayStrOf(row) -> 'AAAA-MM-DD', keep}
+  // opts: {metaOf(model) -> {pixel, amb}, dayStrOf(row) -> 'AAAA-MM-DD', keep, exclude [jornadaId]}
   const multisetEq = (a, b) => a.length === b.length && JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort());
-  const volcable = a => !!(a && !a.open && a.day && a.day >= START_ISO);
-  // jids: jornadas a volcar (null = todas las cerradas, más las filas huérfanas de jornadas borradas o reabiertas)
-  function volcadoPlan(rows, analyses, jids, opts) {
+  // days: días a volcar (null = todos los que tienen jornadas cerradas, más los que solo tienen filas ⏱ FICHAJE huérfanas)
+  function volcadoPlan(rows, analyses, days, opts) {
     opts = opts || {};
     const ds = r => (r.day ? r.day : opts.dayStrOf(r)), keep = opts.keep || {};
-    const byId = new Map(analyses.map(a => [a.jornadaId, a]));
-    let list = jids ? [...new Set(jids)] : analyses.filter(volcable).map(a => a.jornadaId);
-    if (!jids) for (const r of rows) if (r.src === 'fichaje' && r.jornadaId && !list.includes(r.jornadaId)) list.push(r.jornadaId);
-    const items = list.map(jid => {
-      const a = byId.get(jid), gen = volcable(a) ? jornadaRows(a, opts.metaOf) : [];
-      const cur = [];
-      rows.forEach((r, i) => { if (r.src === 'fichaje' && r.jornadaId === jid) cur.push(i); });
-      const same = multisetEq(cur.map(i => rowKey(rows[i], ds(rows[i]))), gen.map(g => rowKey(g, g.day)));
-      return { jornadaId: jid, day: a ? a.day : (cur.length ? ds(rows[cur[0]]) : null), company: a ? a.company : '',
-        start: a ? a.start : NaN, end: a ? a.end : NaN, open: a ? a.open : false, exists: !!a, gen, current: cur, same };
+    const bd = byDay(entran(analyses, opts.exclude));
+    let list = days ? [...new Set(days)] : [...bd.keys()];
+    if (!days) for (const r of rows) if (r.src === 'fichaje') { const d = ds(r); if (d && !list.includes(d)) list.push(d); }
+    list = list.filter(Boolean).sort();
+    const items = list.map(day => {
+      const js = bd.get(day) || [], gen = dayRows(js, day, opts.metaOf);
+      const cur = [], legacy = [];
+      rows.forEach((r, i) => { if (r.src === 'fichaje' && ds(r) === day) { cur.push(i); if (r.jornadaId) legacy.push(i); } });
+      // «igual» solo si las filas actuales son las generadas y ninguna es del formato anterior
+      const same = !legacy.length && multisetEq(cur.map(i => rowKey(rows[i], ds(rows[i]))), gen.map(g => rowKey(g, g.day)));
+      return { day, jornadaIds: js.map(a => a.jornadaId), companies: [...new Set(js.map(a => normCompany(a.company)))], gen, current: cur, legacy, same,
+        exists: js.length > 0, open: analyses.some(a => a.open && a.day === day) };
     });
     // Filas del Excel de los días que cambian: las que coinciden se adoptan; las demás (salvo las mantenidas) se preguntan
     const conflicts = [], adopt = [];
-    const days = [...new Set(items.filter(it => !it.same && it.gen.length).map(it => it.day))].sort();
-    for (const d of days) {
-      const gens = items.filter(it => !it.same && it.day === d).flatMap(it => it.gen.map(g => ({ g, jid: it.jornadaId })));
-      const pool = new Map();
-      for (const x of gens) { const k = rowKey(x.g, d); if (!pool.has(k)) pool.set(k, []); pool.get(k).push(x.jid); }
+    for (const it of items) {
+      if (it.same || !it.gen.length) continue;
+      const d = it.day, pool = new Map();
+      for (const g of it.gen) { const k = rowKey(g, d); if (!pool.has(k)) pool.set(k, 0); pool.set(k, pool.get(k) + 1); }
       const kept = new Set(keep[d] || []), unmatched = [];
       rows.forEach((r, i) => {
         if (r.src || !r.model || ds(r) !== d) return;
-        const k = rowKey(r, d), q = pool.get(k);
-        if (q && q.length) adopt.push({ index: i, jornadaId: q.shift(), day: d });
+        const k = rowKey(r, d);
+        if (pool.get(k) > 0) { pool.set(k, pool.get(k) - 1); adopt.push({ index: i, day: d }); }
         else if (!kept.has(k)) unmatched.push({ index: i, row: r, key: k });
       });
-      if (unmatched.length) conflicts.push({ day: d, rows: unmatched, jornadaIds: [...new Set(gens.map(x => x.jid))],
-        gen: gens.map(x => x.g) });
+      if (unmatched.length) conflicts.push({ day: d, rows: unmatched, jornadaIds: it.jornadaIds, gen: it.gen });
     }
     return { items, conflicts, adopt, pending: items.filter(it => !it.same).length };
   }
   // decisions: {día: 'sumar' | 'sustituir' | 'cancelar'} para los días con conflicto (sin decisión = cancelar)
-  // opts.toRow(filaGenerada) -> fila de Datos (el escritorio pasa day → date). Devuelve {rows, keep, done, cancelled, ...}
+  // opts.toRow(filaGenerada) -> fila de Datos (el escritorio pasa day → date). Devuelve {rows, keep, done[días], cancelled[días], ...}
   function applyVolcado(rows, plan, decisions, opts) {
     opts = opts || {};
     const dec = decisions || {}, toRow = opts.toRow || (r => r);
@@ -617,11 +660,11 @@
     const conflictDays = new Map(plan.conflicts.map(c => [c.day, c]));
     const cancelledDay = d => conflictDays.has(d) && !['sumar', 'sustituir'].includes(dec[d]);
     const todo = plan.items.filter(it => !it.same && !(it.gen.length && cancelledDay(it.day)));
-    const cancelled = plan.items.filter(it => !it.same && it.gen.length && cancelledDay(it.day)).map(it => it.jornadaId);
-    const doneIds = new Set(todo.map(it => it.jornadaId)), remove = new Set();
+    const cancelled = plan.items.filter(it => !it.same && it.gen.length && cancelledDay(it.day)).map(it => it.day);
+    const doneDays = new Set(todo.map(it => it.day)), remove = new Set();
     for (const it of todo) it.current.forEach(i => remove.add(i));
     let adopted = 0, removedExcel = 0, keptExcel = 0;
-    for (const a of plan.adopt) if (doneIds.has(a.jornadaId) && !remove.has(a.index)) { remove.add(a.index); adopted++; }
+    for (const a of plan.adopt) if (doneDays.has(a.day) && !remove.has(a.index)) { remove.add(a.index); adopted++; }
     for (const c of plan.conflicts) {
       if (cancelledDay(c.day)) continue;
       if (dec[c.day] === 'sustituir') { for (const x of c.rows) { remove.add(x.index); removedExcel++; } }
@@ -629,16 +672,19 @@
     }
     const added = todo.flatMap(it => it.gen.map(g => toRow({ ...g })));
     const out = rows.filter((_, i) => !remove.has(i)).concat(added);
-    return { rows: out, keep, done: [...doneIds], cancelled, adopted, removedExcel, keptExcel,
-      removedFichaje: todo.reduce((s, it) => s + it.current.length, 0), added: added.length };
+    return { rows: out, keep, done: [...doneDays], cancelled, adopted, removedExcel, keptExcel,
+      removedFichaje: todo.reduce((s, it) => s + it.current.length, 0), added: added.length,
+      migradas: todo.reduce((s, it) => s + it.legacy.length, 0) };
   }
-  // Estado del volcado de cada jornada: 'volcada' | 'pendiente' | 'sin_filas' (cerrada pero sin modelo) | 'abierta'
+  // Estado del volcado por día y por jornada: 'volcada' | 'pendiente' | 'sin_filas' (día cerrado sin modelo) | 'abierta' | 'fuera' (antes del 05/10/2026)
+  //  days[día]: 'volcada' | 'pendiente' | 'sin_filas' | 'huerfana' (filas ⏱ FICHAJE de un día que ya no tiene jornadas cerradas)
+  //  status[jornadaId]: el de su día (una jornada excluida o en curso no cuenta como volcada)
+  //  pending: días con filas que faltan, sobran, se editaron en Datos o están en el formato anterior
   function volcadoStatus(rows, analyses, opts) {
-    const plan = volcadoPlan(rows, analyses, null, opts), st = {};
-    for (const a of analyses) st[a.jornadaId] = a.open ? 'abierta' : !volcable(a) ? 'fuera' : 'volcada';
-    // pendiente = sus filas en Datos no son las que genera hoy (faltan, sobran o se editaron); huerfana = filas de una jornada que ya no existe
-    for (const it of plan.items) st[it.jornadaId] = !it.same ? (it.exists ? 'pendiente' : 'huerfana') : it.gen.length ? 'volcada' : 'sin_filas';
-    return { status: st, pending: plan.items.filter(it => !it.same).map(it => it.jornadaId) };
+    const plan = volcadoPlan(rows, analyses, null, opts), days = Object.create(null), st = Object.create(null), ex = new Set((opts && opts.exclude) || []);
+    for (const it of plan.items) days[it.day] = !it.same ? (it.exists ? 'pendiente' : 'huerfana') : it.gen.length ? 'volcada' : 'sin_filas';
+    for (const a of analyses) st[a.jornadaId] = a.open ? 'abierta' : !volcable(a) ? 'fuera' : ex.has(a.jornadaId) ? 'pendiente' : (days[a.day] || 'volcada');
+    return { status: st, days, pending: plan.items.filter(it => !it.same).map(it => it.day), legacyDays: plan.items.filter(it => it.legacy.length).map(it => it.day) };
   }
 
   // ---------------- indicadores ----------------
@@ -653,17 +699,28 @@
       horasPorTile: rep > 0 ? hours / rep : null,
       eurHora, devHora: dev(eurHora, bh) };
   }
-  // cfg: {priceOf(model) -> €/tile, jornada (h/día), baremo (€/día)}
+  // V4 · Fase 3 · paso 4: precio POR JORNADA (gancho opcional cfg.priceAt(modelo, jornada) -> €/tile).
+  //  · Precio no válido = 0: Number(…) || 0 y, además, finito y > 0.
+  //  · Los reparados de cada modelo se agrupan por precio en un Map (clave NUMÉRICA: sin pasar a texto, sin prototipo y en orden de
+  //    primera aparición) y el importe es Σ reparados_p × p en ese orden. Con un solo precio es 0 + R × p, idéntico bit a bit a R × p.
+  //  · Solo se pregunta el precio de lo que tiene reparados (como compute(), que solo factura filas con tiles).
+  const precioPositivo = v => { const n = Number(v) || 0; return isFinite(n) && n > 0 ? n : 0; };
+  const anotarPrecio = (g, rep, p) => { g.set(p, (g.has(p) ? g.get(p) : 0) + rep); };
+  const importeAgrupado = g => { let f = 0; for (const [p, r] of g) f += r * p; return f; };
+  // cfg: {priceOf(model) -> €/tile, jornada (h/día), baremo (€/día)} y, opcional, priceAt(model, analysis) -> €/tile (precio de esa jornada)
   function sumModels(analyses, cfg) {
-    const acc = {}, order = [];
+    const acc = Object.create(null), order = [];
+    const pa = typeof cfg.priceAt === 'function' ? cfg.priceAt : null;
     for (const a of analyses) for (const m of a.order) {
-      if (!acc[m]) { acc[m] = { ms: 0, effMs: 0, rep: 0, sinRep: 0, desc: 0 }; order.push(m); }
+      if (!acc[m]) { acc[m] = { ms: 0, effMs: 0, rep: 0, sinRep: 0, desc: 0, porPrecio: new Map() }; order.push(m); }
       const x = a.models[m];
       acc[m].ms += x.ms; acc[m].effMs += x.effMs || 0; acc[m].rep += x.rep; acc[m].sinRep += x.sinRep || 0; acc[m].desc += x.desc;
+      if (pa && x.rep > 0) anotarPrecio(acc[m].porPrecio, x.rep, precioPositivo(pa(m, a)));
     }
-    const models = {}; let H = 0, E = 0, R = 0, S = 0, D = 0, F = 0;
+    const models = Object.create(null); let H = 0, E = 0, R = 0, S = 0, D = 0, F = 0;
     for (const m of order) {
-      const s = acc[m], h = s.ms / 3600000, e = s.effMs / 3600000, f = s.rep * (Number(cfg.priceOf(m)) || 0);
+      let s = acc[m], h = s.ms / 3600000, e = s.effMs / 3600000, f = s.rep * (Number(cfg.priceOf(m)) || 0);
+      if (pa) f = importeAgrupado(s.porPrecio);          // con priceAt, Σ reparados_p × p; sin él, el importe de siempre
       models[m] = statsOf(h, s.rep, s.sinRep, s.desc, f, cfg.jornada, cfg.baremo, e); H += h; E += e; R += s.rep; S += s.sinRep; D += s.desc; F += f;
     }
     return { order, models, total: statsOf(H, R, S, D, F, cfg.jornada, cfg.baremo, E) };
@@ -700,7 +757,7 @@
   // no necesita ajuste: la media lo compensa. Las horas «sin asignar» (modelo sin reparados) cuentan en el numerador.
   // Devuelve {modelo: {hours, rep, sinRep, desc, ent, jornadas, horasPorTile = horas ÷ reparados}}
   function modelAverages(analyses) {
-    const out = {};
+    const out = Object.create(null);
     for (const a of analyses) for (const m of a.order) {
       const s = a.models[m], o = out[m] || (out[m] = { ms: 0, rep: 0, sinRep: 0, desc: 0, jornadas: 0 });
       o.ms += s.ms; o.rep += s.rep; o.sinRep += s.sinRep || 0; o.desc += s.desc; o.jornadas++;
@@ -709,6 +766,22 @@
       const o = out[m]; o.hours = o.ms / 3600000; o.ent = o.rep + o.sinRep;
       o.horasPorTile = o.rep > 0 ? o.hours / o.rep : null;
     }
+    return out;
+  }
+  // Fase 3 · paso 4: las medias de modelAverages más, con cfg.priceAt, dos campos por modelo:
+  //  · fact: Σ reparados_p × p, agrupados por precio como en sumModels (Map con clave numérica, orden de primera aparición);
+  //  · conPrecio: alguna de sus jornadas tiene precio > 0 (aquí se pregunta el precio de TODAS sus jornadas, también sin reparados).
+  // Sin cfg o sin priceAt devuelve exactamente lo de modelAverages.
+  function modelAveragesConPrecio(analyses, cfg) {
+    const out = modelAverages(analyses), pa = cfg && typeof cfg.priceAt === 'function' ? cfg.priceAt : null;
+    if (!pa) return out;
+    const grupos = Object.create(null);
+    for (const a of analyses) for (const m of a.order) {
+      const x = grupos[m] || (grupos[m] = { g: new Map(), conPrecio: false }), p = precioPositivo(pa(m, a));
+      if (p > 0) x.conPrecio = true;
+      if (a.models[m].rep > 0) anotarPrecio(x.g, a.models[m].rep, p);
+    }
+    for (const m in out) { out[m].fact = importeAgrupado(grupos[m].g); out[m].conPrecio = grupos[m].conPrecio; }
     return out;
   }
 
@@ -848,8 +921,8 @@
     validateEvent, validateFile, buildCatalog, validateCatalog, buildExport, catalogReport, filterEventsByDays, exportFileName, checkGenerated,
     normName, pixelOf, similarNames, proposeCompanies,
     groupJornadas, analyzeJornada, analyzeAll, resolveDayImput, findOverlaps, dayTimeline, missingDays,
-    jornadaRows, rowKey, retagRows, replaceJornadaRows, excelRowsOfDay, volcadoPlan, applyVolcado, volcadoStatus,
-    jornadaStats, dayStats, periodStats, modelAverages, liveCounters,
+    dayRows, jornadaRows, generatedRows, rowKey, retagRows, replaceDayRows, excelRowsOfDay, volcadoPlan, applyVolcado, volcadoStatus,
+    jornadaStats, dayStats, periodStats, modelAverages, modelAveragesConPrecio, liveCounters,
     contentKey, compareImport, newerOf, importBlocked, defaultSelection, applyImport, importCounts, importOverlaps, groupImport
   };
 });

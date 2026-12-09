@@ -70,7 +70,11 @@
   }
   const nameBackup = day => F.exportFileName('backup', { day });
   const nameEvents = (from, to, day) => F.exportFileName('export', { from, to, day });
-  const toText = file => JSON.stringify(file, null, 2);
+  // Compacto, sin sangría: mismo contenido y formato (ledrc.fichaje v1), un 27 % menos de bytes
+  const toText = file => JSON.stringify(file);
+  // Ediciones y borrados que lleva un archivo de eventos (rev > 1 o deleted): en el escritorio solo llegan si se importa
+  // con «Reemplazar» («Solo nuevos» los deja como estaban). Puede contar de más (p. ej. un borrado que allí será nuevo).
+  const countChanges = file => ((file && file.events) || []).filter(e => e.deleted === true || Number(e.rev) > 1).length;
 
   // ---------------- entregar un archivo: compartir o descargar ----------------
   // env = {nav, doc, URL, Blob, File}. mode: 'compartir' (si se puede) o 'descargar'.
@@ -113,5 +117,5 @@
     return { events: r.events, changed: r.events.filter(e => ids.has(e.id)), added: r.added, replaced: r.replaced };
   }
 
-  return { PRICE_KEY, readCatalog, catalogChanges, readEvents, buildBackup, buildEvents, nameBackup, nameEvents, toText, canShareFiles, deliver, previewImport, applyPreview, kindName };
+  return { PRICE_KEY, readCatalog, catalogChanges, readEvents, buildBackup, buildEvents, nameBackup, nameEvents, toText, countChanges, canShareFiles, deliver, previewImport, applyPreview, kindName };
 });
