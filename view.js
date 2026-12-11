@@ -157,7 +157,7 @@
   }
 
   // ---------------- editar o borrar un fichaje de este dispositivo: hoja inferior ----------------
-  // E = estado de la hoja {hm, company, model, qty, result, toModel, ask, confirm, err}; ev = el evento;
+  // E = estado de la hoja {hm, company, model, qty, result, modulo, toModel, ask, confirm, err}; ev = el evento;
   // c = {companies, models (de la empresa de la jornada)}. La confirmación del borrado va dentro de la hoja.
   function editSheet(E, ev, c) {
     const t = Date.parse(ev.ts), nd = F.dayOf(new Date(t)) !== ev.day ? ' <small>+1 día</small>' : '', ty = ev.type;
@@ -170,8 +170,9 @@
     if (ty === 'entrega') {
       f += `<div class="seg" role="radiogroup" aria-label="Resultado">${Object.keys(RES).map(k => `<button role="radio" aria-checked="${E.result === k}" class="${E.result === k ? 'on ' + k : ''}" data-act="edRes" data-r="${k}">${RES[k]}</button>`).join('')}</div>
       <div class="qty"><button class="step" data-act="edQty" data-d="-1" aria-label="Menos">−</button><input id="ed-qty" data-ed="qty" type="number" inputmode="numeric" min="1" max="999" value="${esc(E.qty)}" aria-label="Cantidad"><button class="step" data-act="edQty" data-d="1" aria-label="Más">+</button></div>`;
-      // P6 (D-P6-1): el nº de módulo se ve pero no se cambia desde el móvil; editar la entrega lo conserva
-      if (modTxt(ev)) f += `<p class="small modro">Nº de módulo: <b>${esc(modTxt(ev))}</b> <span class="dim">(no se cambia desde el móvil)</span></p>`;
+      // P7 (7.4): el nº de módulo se cambia aquí (antes, P6 D-P6-1, era una línea de solo lectura). Vacío = sin número.
+      const mv = E.modulo !== undefined ? E.modulo : modTxt(ev);
+      f += `<label class="lbl" for="ed-modulo">Nº de módulo (opcional)</label><input id="ed-modulo" data-ed="modulo" type="text" maxlength="40" autocomplete="off" autocapitalize="characters" inputmode="text" spellcheck="false" placeholder="—" value="${esc(mv)}">`;
     }
     if (ty === 'imputacion') f += `<label class="lbl" for="ed-to">Imputar las horas de ${esc(ev.model)} a</label><select id="ed-to" data-ed="toModel">${opt('', '— Sin asignar —', !E.toModel)}${list(c.models.filter(m => m !== ev.model), E.toModel).map(x => opt(x, x, x === E.toModel)).join('')}</select>`;
     const body = E.ask

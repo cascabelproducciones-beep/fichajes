@@ -290,8 +290,8 @@
     return null;
   }
 
-  // cambios: {hm, company, model, qty, result, toModel} según el tipo:
-  //  inicio: hora y empresa · fin y pausas: hora · modelo: hora y modelo · entrega: hora, modelo, resultado y cantidad ·
+  // cambios: {hm, company, model, qty, result, modulo, toModel} según el tipo:
+  //  inicio: hora y empresa · fin y pausas: hora · modelo: hora y modelo · entrega: hora, modelo, resultado, cantidad y nº de módulo ·
   //  imputación: destino. Devuelve {put:[evento], event} o {error}.
   function editar(events, devId, cat, id, cambios, now) {
     now = now || new Date(); const c = cambios || {};
@@ -327,6 +327,9 @@
       if (!F.RESULTS.includes(c.result)) return err('Elige el resultado: reparado, sin reparar o descartado.');
       ch.result = c.result;
     }
+    // P7 (D-P7-7): nº de módulo de una entrega, comparado recortado (normModulo del núcleo: vacío, espacios y ausente son
+    // «sin número»). Vaciarlo lo quita: editEvent no deja la clave. No pregunta «¿sigue vigente?»: eso es solo al registrar.
+    if (c.modulo !== undefined && t === 'entrega' && F.normModulo(c.modulo) !== F.normModulo(ev.modulo)) ch.modulo = F.normModulo(c.modulo) || '';
     if (c.toModel !== undefined && t === 'imputacion' && F.normModel(c.toModel) !== ev.toModel) {
       const to = F.normModel(c.toModel);
       if (to && !cat) return sinCat();

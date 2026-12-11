@@ -11,14 +11,28 @@ const PREFIX = 'fichaje-';
 const CACHE = PREFIX + self.APP_VERSION;
 // Todo lo que necesita la app para abrirse sin red (hay un test que comprueba que no falta ningún archivo de pwa/)
 const FILES = [
-  './', 'index.html', 'fichaje.html', 'styles.css', 'version.js',
+  './', 'index.html', 'fichaje.html', 'styles.css', 'arranque.js', 'version.js',
   'fichaje-core.js', 'store.js', 'logic.js', 'files.js', 'view.js', 'install.js', 'app.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'
 ];
+// P7: cada archivo se pide con «?v=<versión>». Es otra dirección para la CDN, así que llega el del despliegue nuevo y
+// no una copia vieja que la CDN tuviera guardada (cache:'reload' solo salta el caché HTTP del navegador).
+const conVersion = f => f + '?v=' + encodeURIComponent(self.APP_VERSION);
 
 self.addEventListener('install', event => {
-  // cache:'reload' evita llenar la caché nueva con copias viejas del caché HTTP del navegador
-  event.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))));
+  // P7: antes de abrir la caché se comprueba que version.js servido es esta misma versión. Si la CDN aún da el viejo,
+  // la instalación falla sin escribir nada (el navegador lo reintenta en la siguiente comprobación) y no se mezclan
+  // archivos de dos versiones en una caché con el mismo nombre.
+  event.waitUntil(
+    fetch(new Request(conVersion('version.js'), { cache: 'reload' }))
+      .then(r => { if (!r || !r.ok) throw new Error('no se pudo descargar version.js'); return r.text(); })
+      .then(t => {
+        const m = /APP_VERSION\s*=\s*'([^']*)'/.exec(String(t));
+        if (!m || m[1] !== self.APP_VERSION) throw new Error('version.js servido (' + (m ? m[1] : '?') + ') no es ' + self.APP_VERSION);
+      })
+      .then(() => caches.open(CACHE))
+      .then(c => c.addAll(FILES.map(f => new Request(conVersion(f), { cache: 'reload' }))))
+  );
 });
 
 self.addEventListener('activate', event => {
@@ -44,7 +58,8 @@ self.addEventListener('fetch', event => {
       if (hit) return hit;
       return fetch(req).catch(() => {
         // sin red y sin copia: al abrir una página se devuelve la app; lo demás falla sin más
-        if (req.mode === 'navigate') return caches.open(CACHE).then(c => c.match('fichaje.html'));
+        // (P7: la copia se guarda como «fichaje.html?v=…», por eso ignoreSearch)
+        if (req.mode === 'navigate') return caches.open(CACHE).then(c => c.match('fichaje.html', { ignoreSearch: true }));
         return Response.error();
       });
     })

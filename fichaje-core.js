@@ -37,7 +37,10 @@
   const START_ISO = '2026-10-05';          // no hay datos antes del 05/10/2026
   const LONG_JORNADA_H = 14;               // aviso: posible fin de jornada olvidado
   // Campos que forman el contenido de un evento (rev y updatedAt no: son metadatos de versión)
-  const CONTENT_FIELDS = ['jornadaId', 'dev', 'day', 'type', 'ts', 'company', 'model', 'qty', 'result', 'toModel', 'deleted'];
+  // P7 (D6): también el nº de módulo, normalizado en contentKey (recortado; ausente, vacío o no texto = null)
+  const CONTENT_FIELDS = ['jornadaId', 'dev', 'day', 'type', 'ts', 'company', 'model', 'qty', 'result', 'toModel', 'deleted', 'modulo'];
+  // P7: nº de módulo de una entrega: texto recortado, o null si falta, queda vacío o no es texto
+  const normModulo = v => (typeof v === 'string' && v.trim() ? v.trim() : null);
   // Orden dentro del mismo instante: el inicio va primero y el fin el último; el resto, en el orden
   // en que se ficharon (la ordenación es estable), p. ej. pausa y reanudar pulsados en el mismo segundo
   const TYPE_ORDER = { jornada_inicio: 0, modelo: 1, pausa_fin: 1, entrega: 1, pausa_inicio: 1, jornada_fin: 2, imputacion: 3 };
@@ -114,6 +117,11 @@
     if ('model' in out) out.model = normModel(out.model);
     if ('toModel' in out) out.toModel = normModel(out.toModel);
     if ('qty' in out) out.qty = Math.round(Number(out.qty));
+    // P7: el nº de módulo solo se cambia en las entregas: recortado; vacío (o solo espacios) quita la clave, como al crear
+    if (changes && 'modulo' in changes && out.type === 'entrega') {
+      const m = String(changes.modulo == null ? '' : changes.modulo).trim();
+      if (m) out.modulo = m; else delete out.modulo;
+    }
     out.rev = (Number(ev.rev) || 1) + 1; out.updatedAt = localIso(now ? new Date(now) : new Date());
     return out;
   }
@@ -144,36 +152,49 @@
     }
     return e;
   }
-  // Valida la envoltura y cada evento. Devuelve {ok, errors[], kind, device, events[] (válidos), invalid[{index,id,errors}]}
+  // Valida la envoltura y cada evento. Devuelve {ok, errors[], kind, device, events[] (válidos), invalid[{index,id,errors}], prueba}
+  // P7 (D-C1): prueba = el archivo lleva la marca interna del MODO PRUEBA (solo cuenta prueba === true)
   function validateFile(obj, allowedKinds) {
     const errors = [];
-    if (!obj || typeof obj !== 'object') return { ok: false, errors: ['el archivo no es un JSON de objeto'], events: [], invalid: [] };
+    if (!obj || typeof obj !== 'object') return { ok: false, errors: ['el archivo no es un JSON de objeto'], events: [], invalid: [], prueba: false };
+    const prueba = obj.prueba === true;
     if (obj.schema !== SCHEMA) errors.push(`no es un archivo de fichaje (schema «${obj.schema}»)`);
     if (obj.version !== VERSION) errors.push(`versión ${obj.version} no admitida (se espera ${VERSION})`);
     if (!KINDS.includes(obj.kind)) errors.push('tipo de archivo desconocido: ' + obj.kind);
     else if (allowedKinds && !allowedKinds.includes(obj.kind)) errors.push(`aquí no se admite un archivo de tipo «${obj.kind}»`);
     if (obj.kind === 'catalogo') {
       const c = validateCatalog(obj);
-      return { ok: !errors.length && c.ok, errors: errors.concat(c.errors), kind: obj.kind, catalog: c.catalog, events: [], invalid: [] };
+      return { ok: !errors.length && c.ok, errors: errors.concat(c.errors), kind: obj.kind, catalog: c.catalog, events: [], invalid: [], prueba };
     }
-    if (!Array.isArray(obj.events)) { errors.push('falta la lista de eventos'); return { ok: false, errors, events: [], invalid: [] }; }
+    if (!Array.isArray(obj.events)) { errors.push('falta la lista de eventos'); return { ok: false, errors, events: [], invalid: [], prueba }; }
     const events = [], invalid = [];
     obj.events.forEach((ev, i) => {
       const e = validateEvent(ev);
       if (e.length) invalid.push({ index: i, id: ev && ev.id, errors: e });
       else events.push({ ...ev, deleted: ev.deleted === true });
     });
-    return { ok: !errors.length, errors, kind: obj.kind, device: obj.device || null, exportedAt: obj.exportedAt || null, events, invalid };
+    return { ok: !errors.length, errors, kind: obj.kind, device: obj.device || null, exportedAt: obj.exportedAt || null, events, invalid, prueba };
+  }
+  // P7 (D-C1, D-P7-3 y D-P7-5): ¿se rechaza este archivo leído (v = validateFile) con este nombre en esta app?
+  // En la app de prueba se admite todo. En la real, no entra un archivo con la marca del MODO PRUEBA ni, para los
+  // archivos anteriores a la marca, uno cuyo nombre empiece por «fichaje_PRUEBA_». Devuelve el motivo o ''.
+  function rechazoPrueba(v, nombre, appPrueba) {
+    if (appPrueba) return '';
+    if (v && v.prueba === true) return 'es un archivo del MODO PRUEBA y no se importa en los datos reales';
+    const base = String(nombre == null ? '' : nombre).split(/[\\/]/).pop();
+    if (/^fichaje_PRUEBA_/i.test(base)) return 'su nombre dice que es del MODO PRUEBA («fichaje_PRUEBA_…») y no se importa en los datos reales';
+    return '';
   }
 
   // ---------------- catálogo (sin precios) ----------------
   // {schema, version, kind:'catalogo', exportedAt, companies:[...], models:[{model, company, pixel, amb, tpm}]}
-  function buildCatalog(models, now) {
+  // P7 (D-C1): o.prueba → lleva la marca «prueba: true» (sin ella, el archivo es igual que antes)
+  function buildCatalog(models, now, o) {
     const list = models.filter(m => normModel(m.model) && normCompany(m.company))
       .filter((m, i, arr) => arr.findIndex(x => normModel(x.model) === normModel(m.model)) === i)      // un modelo, una entrada
       .map(m => ({ model: normModel(m.model), company: normCompany(m.company), pixel: m.pixel || '', amb: m.amb || '', tpm: Number(m.tpm) > 0 ? Number(m.tpm) : null }))
       .sort((a, b) => a.company.localeCompare(b.company, 'es') || a.model.localeCompare(b.model, 'es'));
-    return { schema: SCHEMA, version: VERSION, kind: 'catalogo', exportedAt: localIso(now || new Date()),
+    return { schema: SCHEMA, version: VERSION, kind: 'catalogo', exportedAt: localIso(now || new Date()), ...(o && o.prueba ? { prueba: true } : {}),
       companies: [...new Set(list.map(m => m.company))], models: list };
   }
   function validateCatalog(obj) {
@@ -238,21 +259,22 @@
   }
 
   // ---------------- exportación ----------------
-  function buildExport(events, device, kind, now) {
+  // P7 (D-C1): o.prueba → lleva la marca «prueba: true» (sin ella, el archivo es igual que antes)
+  function buildExport(events, device, kind, now, o) {
     return { schema: SCHEMA, version: VERSION, kind: kind || 'export', device: device || null,
-      exportedAt: localIso(now || new Date()), events: events.map(e => ({ ...e })) };
+      exportedAt: localIso(now || new Date()), ...(o && o.prueba ? { prueba: true } : {}), events: events.map(e => ({ ...e })) };
   }
 
   // ---------------- exportaciones desde el escritorio ----------------
   // Catálogo para el móvil: solo modelos CON empresa. Devuelve {file, excluded[]} con los modelos dejados fuera
   // (sin empresa) para avisar de cuáles son. models: [{model, company, pixel, amb, tpm}] (sin precios).
-  function catalogReport(models, now) {
+  function catalogReport(models, now, o) {
     const seen = new Set(), excluded = [];
     for (const m of models) {
       const name = normModel(m.model); if (!name || seen.has(name)) continue; seen.add(name);
       if (!normCompany(m.company)) excluded.push(name);
     }
-    return { file: buildCatalog(models, now), excluded: excluded.sort((a, b) => a.localeCompare(b, 'es')) };
+    return { file: buildCatalog(models, now, o), excluded: excluded.sort((a, b) => a.localeCompare(b, 'es')) };
   }
   // Eventos de los días [from, to] (AAAA-MM-DD; vacío = sin límite). Se filtra por el día de la jornada, así una jornada
   // que pasa de medianoche sale entera. Incluye los eventos borrados: así el borrado también viaja y no se resucita.
@@ -832,7 +854,7 @@
   }
 
   // ---------------- importación ----------------
-  const contentKey = ev => JSON.stringify(CONTENT_FIELDS.map(k => ev[k] === undefined ? null : ev[k]));
+  const contentKey = ev => JSON.stringify(CONTENT_FIELDS.map(k => k === 'modulo' ? normModulo(ev[k]) : ev[k] === undefined ? null : ev[k]));
   // Compara eventos entrantes con los locales. status: nuevo | existe | difiere; newer: entrante | local | igual
   function compareImport(localEvents, incoming) {
     const local = new Map(localEvents.map(e => [e.id, e]));
@@ -917,8 +939,8 @@
   return {
     SCHEMA, VERSION, KINDS, TYPES, RESULTS, START_ISO, CONTENT_FIELDS,
     round2, splitRound, normCompany, normModel, isDay, localIso, dayOf, newId,
-    makeDevice, emptyStore, makeEvent, makeJornadaEvent, editEvent, deleteEvent,
-    validateEvent, validateFile, buildCatalog, validateCatalog, buildExport, catalogReport, filterEventsByDays, exportFileName, checkGenerated,
+    makeDevice, emptyStore, makeEvent, makeJornadaEvent, editEvent, deleteEvent, normModulo,
+    validateEvent, validateFile, rechazoPrueba, buildCatalog, validateCatalog, buildExport, catalogReport, filterEventsByDays, exportFileName, checkGenerated,
     normName, pixelOf, similarNames, proposeCompanies,
     groupJornadas, analyzeJornada, analyzeAll, resolveDayImput, findOverlaps, dayTimeline, missingDays,
     dayRows, jornadaRows, generatedRows, rowKey, retagRows, replaceDayRows, excelRowsOfDay, volcadoPlan, applyVolcado, volcadoStatus,

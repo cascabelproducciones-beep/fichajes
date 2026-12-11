@@ -19,11 +19,26 @@
   }
   const kindName = k => ({ catalogo: 'catálogo', backup: 'copia de seguridad', export: 'eventos exportados' }[k] || String(k));
 
+  // ---------------- P7 (D-C1, D-P7-3 a D-P7-5): MODO PRUEBA ----------------
+  // La app publicada se sirve desde *.github.io. Servida desde cualquier otro sitio (localhost, la red local) es la de
+  // prueba: lo que exporta lleva la marca «prueba: true» y el nombre «fichaje_PRUEBA_…», y al importar lo admite todo.
+  const esPrueba = host => !/\.github\.io$/i.test(String(host == null ? '' : host));
+  const AVISO_PRUEBA = 'Este archivo es del MODO PRUEBA y no se importa en los datos reales.';
+  // o = {nombre (del archivo), prueba (la app es la de prueba)}; sin o, como la app publicada. v = F.validateFile(...).
+  // Devuelve el aviso o '' (la regla es la del núcleo: rechazoPrueba).
+  function rechazo(v, o) {
+    o = o || {};
+    if (!F.rechazoPrueba(v, o.nombre, o.prueba === true)) return '';
+    return AVISO_PRUEBA + (v && v.prueba === true ? '' : ' Lo dice su nombre («fichaje_PRUEBA_…»).');
+  }
+
   // ---------------- catálogo ----------------
   // Solo se acepta kind:"catalogo" y sin precios. Devuelve {ok, errors[], catalog:{companies, models, exportedAt}}
-  function readCatalog(text) {
+  // P7: o = {nombre, prueba}; un catálogo del MODO PRUEBA en la app publicada → {ok:false, errors:[aviso], rechazoPrueba:true}
+  function readCatalog(text, op) {
     const p = parse(text); if (!p.ok) return { ok: false, errors: [p.error], catalog: null };
-    const o = p.obj;
+    const o = p.obj, v = F.validateFile(o, ['catalogo']), rz = rechazo(v, op);
+    if (rz) return { ok: false, errors: [rz], catalog: null, rechazoPrueba: true };
     if (!o || typeof o !== 'object' || Array.isArray(o)) return { ok: false, errors: ['el archivo no es un catálogo'], catalog: null };
     if (o.schema !== F.SCHEMA) return { ok: false, errors: ['no es un archivo de fichaje'], catalog: null };
     if (o.kind !== 'catalogo') return { ok: false, errors: [`es un archivo de tipo «${kindName(o.kind)}», no un catálogo. Aquí solo se importa el catálogo; los eventos se importan en «Restaurar o importar eventos».`], catalog: null };
@@ -31,7 +46,6 @@
     for (const k of Object.keys(o)) if (PRICE_KEY.test(k)) prices.push(k);
     if (Array.isArray(o.models)) o.models.forEach((m, i) => { if (m && typeof m === 'object') for (const k of Object.keys(m)) if (PRICE_KEY.test(k)) prices.push(`modelo ${i + 1}: ${k}`); });
     if (prices.length) return { ok: false, errors: ['el catálogo lleva precios y no se importa (' + [...new Set(prices)].slice(0, 4).join(', ') + '). Genera de nuevo el catálogo en el escritorio.'], catalog: null };
-    const v = F.validateFile(o, ['catalogo']);
     if (!v.ok) return { ok: false, errors: v.errors, catalog: null };
     if (!v.catalog.models.length) return { ok: false, errors: ['el catálogo no tiene ningún modelo'], catalog: null };
     // Se guarda solo lo que sale validado del núcleo (empresas, modelos y su fecha): nada más del archivo
@@ -51,25 +65,28 @@
 
   // ---------------- eventos: copia, exportación e importación ----------------
   // Lee un archivo de eventos (copia o exportación). El catálogo y lo que no es de fichaje se rechazan con un motivo claro.
-  function readEvents(text) {
+  // P7: o = {nombre, prueba}; un archivo del MODO PRUEBA en la app publicada → {ok:false, errors:[aviso], rechazoPrueba:true}
+  function readEvents(text, op) {
     const p = parse(text); if (!p.ok) return { ok: false, errors: [p.error], events: [], invalid: [] };
-    const o = p.obj;
+    const o = p.obj, v = F.validateFile(o, ['backup', 'export']), rz = rechazo(v, op);
+    if (rz) return { ok: false, errors: [rz], events: [], invalid: [], rechazoPrueba: true };
     if (o && o.kind === 'catalogo') return { ok: false, errors: ['es un catálogo, no una copia de eventos. Impórtalo en la sección «Catálogo».'], events: [], invalid: [] };
-    const v = F.validateFile(o, ['backup', 'export']);
     if (!v.ok) return { ok: false, errors: v.errors, events: v.events || [], invalid: v.invalid || [] };
     if (!v.events.length && !v.invalid.length) return { ok: false, errors: ['el archivo no trae ningún evento'], events: [], invalid: [] };
     return v;
   }
   // Copia de seguridad: TODOS los eventos (también los borrados) con el id del dispositivo
-  function buildBackup(events, device, now) { return checked(F.buildExport(events, device, 'backup', now)); }
+  // P7: o = {prueba}: en la app de prueba, la marca «prueba: true»; sin o (o prueba false), el archivo de siempre
+  function buildBackup(events, device, now, o) { return checked(F.buildExport(events, device, 'backup', now, pr(o))); }
   // Eventos de unas fechas (AAAA-MM-DD; vacío = sin límite). Incluye los borrados para que el borrado también viaje.
-  function buildEvents(events, device, from, to, now) { return checked(F.buildExport(F.filterEventsByDays(events, from, to), device, 'export', now)); }
+  function buildEvents(events, device, from, to, now, o) { return checked(F.buildExport(F.filterEventsByDays(events, from, to), device, 'export', now, pr(o))); }
+  const pr = o => ({ prueba: !!(o && o.prueba === true) });
   function checked(file) {
     const c = F.checkGenerated(file);
     return c.ok ? { ok: true, file, count: c.count } : { ok: false, errors: c.errors, file: null, count: 0 };
   }
-  const nameBackup = day => F.exportFileName('backup', { day });
-  const nameEvents = (from, to, day) => F.exportFileName('export', { from, to, day });
+  const nameBackup = (day, o) => F.exportFileName('backup', { day, prueba: pr(o).prueba });
+  const nameEvents = (from, to, day, o) => F.exportFileName('export', { from, to, day, prueba: pr(o).prueba });
   // Compacto, sin sangría: mismo contenido y formato (ledrc.fichaje v1), un 27 % menos de bytes
   const toText = file => JSON.stringify(file);
   // Ediciones y borrados que lleva un archivo de eventos (rev > 1 o deleted): en el escritorio solo llegan si se importa
@@ -117,5 +134,5 @@
     return { events: r.events, changed: r.events.filter(e => ids.has(e.id)), added: r.added, replaced: r.replaced };
   }
 
-  return { PRICE_KEY, readCatalog, catalogChanges, readEvents, buildBackup, buildEvents, nameBackup, nameEvents, toText, countChanges, canShareFiles, deliver, previewImport, applyPreview, kindName };
+  return { PRICE_KEY, esPrueba, AVISO_PRUEBA, readCatalog, catalogChanges, readEvents, buildBackup, buildEvents, nameBackup, nameEvents, toText, countChanges, canShareFiles, deliver, previewImport, applyPreview, kindName };
 });

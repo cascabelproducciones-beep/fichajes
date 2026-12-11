@@ -23,9 +23,12 @@
   };
   // P4: novedades de la versión publicada. Se escriben AL PUBLICAR, junto con version.js; solo se muestran si «version»
   // coincide con la de version.js, así nunca sale un texto viejo (si no coincide: «Actualizada a X» a secas).
-  const NOVEDADES = { version: '2026.12.09-1', texto: 'nº de módulo en las entregas, editar y borrar fichajes (✎), recordatorio de copia, avisos de hora y zona, Diagnóstico y ajustes de accesibilidad.' };
+  const NOVEDADES = { version: '2026.12.11-1', texto: 'corregir el nº de módulo al editar (✎), pantalla de aviso si la app no arranca, actualizaciones más seguras y la barra Deshacer ya no quita el foco.' };
   const BLOCK_MSG = 'En iPhone hay que abrir la app desde el icono instalado (Compartir → Añadir a pantalla de inicio). Hasta entonces no se puede fichar ni importar.';
   const env = () => ({ nav: navigator, doc: document, URL, Blob, File: typeof File === 'function' ? File : undefined });
+  // P7 (D-P7-4): fuera de *.github.io (localhost, la red local) es la app de prueba: exporta con la marca y PRUEBA_,
+  // admite al importar los archivos de prueba y lo dice una franja en Archivos. La publicada exporta como siempre.
+  const PRUEBA = FL.esPrueba(location.hostname), PR = { prueba: PRUEBA };
   let toastTimer = null;
 
   // ---------------- mensajes y guardado ----------------
@@ -139,7 +142,7 @@
     // ---- editar o borrar cualquier fichaje de este móvil (botón ✎ del detalle de la jornada) ----
     edOpen(el) {
       const e = S.events.find(x => x.id === el.dataset.eid); if (!e || e.deleted || e.dev !== dev()) return;
-      S.ed = { id: e.id, hm: V.hm(Date.parse(e.ts)), company: e.company || '', model: e.model || '', qty: e.qty || 1, result: e.result || 'reparado', toModel: e.toModel || '', ask: false, confirm: '', err: '' };
+      S.ed = { id: e.id, hm: V.hm(Date.parse(e.ts)), company: e.company || '', model: e.model || '', qty: e.qty || 1, result: e.result || 'reparado', modulo: F.normModulo(e.modulo) || '', toModel: e.toModel || '', ask: false, confirm: '', err: '' };
       render();
     },
     edClose() { S.ed = null; render(); },
@@ -152,7 +155,7 @@
       if (ev.type !== 'imputacion') c.hm = E.hm;
       if (ev.type === 'jornada_inicio') c.company = E.company;
       if (ev.type === 'modelo' || ev.type === 'entrega') c.model = E.model;
-      if (ev.type === 'entrega') { c.qty = E.qty; c.result = E.result; }
+      if (ev.type === 'entrega') { c.qty = E.qty; c.result = E.result; c.modulo = E.modulo; }     // P7: también el nº de módulo
       if (ev.type === 'imputacion') c.toModel = E.toModel;
       const r = L.editar(S.events, dev(), S.catalog, E.id, c, new Date());
       if (r.error) { E.err = r.error; return render(); }
@@ -197,11 +200,11 @@
       let r, name;
       if (what === 'backup') {
         if (!S.events.length) { msg('err', 'Todavía no hay fichajes que guardar.'); return render(); }
-        r = FL.buildBackup(S.events, S.dev, now); name = FL.nameBackup(F.dayOf(now));
+        r = FL.buildBackup(S.events, S.dev, now, PR); name = FL.nameBackup(F.dayOf(now), PR);
       } else {
         const { from, to } = S.exp;
         if (from && to && from > to) { msg('err', 'La fecha «desde» es posterior a «hasta».'); return render(); }
-        r = FL.buildEvents(S.events, S.dev, from, to, now); name = FL.nameEvents(from, to, F.dayOf(now));
+        r = FL.buildEvents(S.events, S.dev, from, to, now, PR); name = FL.nameEvents(from, to, F.dayOf(now), PR);
         if (r.ok && !r.count) { msg('err', 'No hay fichajes en esas fechas.'); return render(); }
       }
       if (!r.ok) { msg('err', 'No se puede generar el archivo: ' + r.errors.join(', ')); return render(); }
@@ -289,14 +292,15 @@
     if (S.blocked) { toast(BLOCK_MSG); return; }
     let text;
     try { text = await file.text(); } catch (e) { msg('err', 'No se pudo leer el archivo.'); return render(); }
+    const op = { nombre: file.name, prueba: PRUEBA };          // P7 (D-P7-3, D-P7-5): archivos del MODO PRUEBA
     if (kind === 'catalog') {
-      const r = FL.readCatalog(text);
-      if (!r.ok) { msg('err', 'Catálogo rechazado: ' + r.errors.join(' ')); return render(); }
+      const r = FL.readCatalog(text, op);
+      if (!r.ok) { msg('err', r.rechazoPrueba ? r.errors[0] : 'Catálogo rechazado: ' + r.errors.join(' ')); return render(); }
       const O = info(), gone = O && !r.catalog.companies.includes(O.j.company) ? O.j.company : '';
       msg(null); S.catPrev = { catalog: r.catalog, changes: FL.catalogChanges(S.catalog, r.catalog), hadCatalog: !!S.catalog, openCompanyGone: gone };
     } else {
-      const v = FL.readEvents(text);
-      if (!v.ok) { msg('err', 'Archivo rechazado: ' + v.errors.join(' ')); return render(); }
+      const v = FL.readEvents(text, op);
+      if (!v.ok) { msg('err', v.rechazoPrueba ? v.errors[0] : 'Archivo rechazado: ' + v.errors.join(' ')); return render(); }
       msg(null);
       S.impPrev = { v, mode: 'nuevos', busy: false, adopt: false, canAdopt: !S.events.length && v.kind === 'backup' && !!(v.device && v.device.id && v.device.id !== S.dev.id),
         fileInfo: { kind: v.kind, device: v.device, exportedAt: v.exportedAt, invalid: v.invalid.length } };
@@ -459,7 +463,9 @@
     const dCopia = L.diasDesde(S.lastBackup, new Date()), stale = !S.lastBackup || dCopia >= L.COPIA_DIAS;
     const P = S.persist || {}, pNo = !P.persisted, mb = b => (b / 1048576).toFixed(1).replace('.', ',') + ' MB';
     const btns = (what) => `<div class="two">${share ? `<button class="big go" data-act="exportFile" data-what="${what}" data-mode="compartir">Compartir</button>` : ''}<button class="big${share ? '' : ' go'}" data-act="exportFile" data-what="${what}" data-mode="descargar">Descargar</button></div>`;
-    return (S.fileMsg ? `<div class="msg ${S.fileMsg.tone}" role="status">${esc(S.fileMsg.text)}</div>` : '')
+    // P7 (D-P7-4): franja del MODO PRUEBA (solo fuera de *.github.io)
+    const franja = PRUEBA ? '<div class="warnbox" id="franja-prueba" role="note"><b>MODO PRUEBA</b>Esta no es la app publicada: lo que exportes lleva la marca de prueba y el nombre «fichaje_PRUEBA_…», y la app real no lo importa.</div>' : '';
+    return franja + (S.fileMsg ? `<div class="msg ${S.fileMsg.tone}" role="status">${esc(S.fileMsg.text)}</div>` : '')
       + `<section class="card"><h2>Catálogo</h2>
         ${cat ? `<div class="row2"><span class="dim">Empresas</span><b>${cat.companies.length}</b></div><div class="row2"><span class="dim">Modelos</span><b>${cat.models.length}</b></div>
           <div class="row2"><span class="dim">Generado</span><b>${esc(cat.exportedAt ? String(cat.exportedAt).slice(0, 10) : '—')}</b></div>` : '<p class="dim">Aún no hay catálogo.</p>'}
@@ -538,6 +544,7 @@
     const ini = S.events.find(e => !e.deleted && e.jornadaId === ev.jornadaId && e.type === 'jornada_inicio');
     return V.editSheet(S.ed, ev, { companies: L.companies(S.catalog), models: L.modelsOf(S.catalog, ini ? ini.company : '') });
   }
+  let undoPintado = null;            // P7: el «Deshacer» (S.undo) para el que está pintada la barra
   function undoBar() {
     const left = S.undo ? Math.ceil((S.undo.until - Date.now()) / 1000) : 0;
     if (!S.undo || left <= 0) { S.undo = null; return ''; }
@@ -571,7 +578,7 @@
     main.innerHTML = `<nav class="tabs" role="tablist">${tabB('hoy', 'Hoy')}${tabB('hist', 'Histórico')}${tabB('files', 'Archivos')}</nav>`
       + banners() + `<div id="vista" role="tabpanel" aria-labelledby="tab-${S.tab}">` + (S.tab === 'hoy' ? viewHoy(R) : S.tab === 'hist' ? viewHist(R) : viewFiles()) + '</div>';
     $('overlay').innerHTML = S.impPrev ? V.importPreview(S.impPrev, F, iniLocal()) :S.catPrev ? V.catalogPreview(S.catPrev) : (impModal(R) || edModal());
-    $('undo').innerHTML = undoBar(); document.body.classList.toggle('has-undo', !!S.undo);
+    $('undo').innerHTML = undoBar(); undoPintado = S.undo; document.body.classList.toggle('has-undo', !!S.undo);
     if (keep && $(keep) && !$(keep).disabled && keep !== 'qty') try { $(keep).focus(); } catch (e) { /* ignorar */ }
     focoVentana(keepD);
   }
@@ -601,7 +608,14 @@
   // Una vez por segundo: panel en vivo y cuenta atrás del «Deshacer». Todo sale de las horas de los eventos y de «ahora».
   function tick() {
     if (S.tab === 'hoy' && $('panel') && !S.imp) $('panel').outerHTML = panelHtml();
-    if (S.undo) { const u = undoBar(); $('undo').innerHTML = u; if (!u) render(); }
+    if (S.undo) {
+      // P7 (D-P7-11): con la barra ya pintada para este mismo «Deshacer», solo cambia la cifra. Así el botón no se
+      // recrea cada segundo y no pierde el foco (teclado, VoiceOver). Si cambia el «Deshacer» o se acaba, se repinta.
+      const left = Math.ceil((S.undo.until - Date.now()) / 1000);
+      const n = left > 0 && undoPintado === S.undo ? $('undo').querySelector('button > span[aria-hidden]:last-child') : null;
+      if (n) { n.textContent = '(' + left + ')'; return; }
+      const u = undoBar(); $('undo').innerHTML = u; undoPintado = S.undo; if (!u) render();
+    }
   }
 
   // ---------------- eventos del DOM ----------------
@@ -748,8 +762,17 @@
       $('main').innerHTML = `<section class="card"><h2>No se puede usar el almacenamiento</h2><p class="bad">${esc(e && e.message || e)}</p><p class="dim">Sin almacenamiento local la app no puede guardar los fichajes. Prueba fuera de la navegación privada.</p></section>`;
       return;
     }
-    startPlatform();
-    render(); setInterval(tick, 1000);
+    // P7: si el primer pintado falla, la guarda de arranque (arranque.js) cambia «Cargando…» por la pantalla de error
+    try {
+      startPlatform();
+      render();
+      window.__arranqueOk = true;     // primer pintado correcto: la guarda se apaga
+      setInterval(tick, 1000);
+    } catch (e) {
+      console.error(e);
+      if (typeof window.__arranqueFallo === 'function') window.__arranqueFallo(e);
+      return;
+    }
     window.__fichaje = S;          // para depurar en el navegador
   }
   init();
